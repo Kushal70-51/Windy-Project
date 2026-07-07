@@ -13,6 +13,18 @@ Setup:
 4. Update PLANT_NAME / PLANT_LAT / PLANT_LON below with your actual
    plant details
 
+ON EC2 / OTHER CLOUD VMs ONLY:
+    AWS EC2 (and some other cloud VMs) expose the same internal metadata
+    address (169.254.169.254) that Google Cloud VMs use. This can trick
+    Google's auth library into thinking it's running on GCP and trying to
+    use the wrong credential type, causing a
+    "401 ACCESS_TOKEN_TYPE_UNSUPPORTED" error even with a correct API key.
+    Fix: run this once before starting the script (and add it to ~/.bashrc
+    so it persists):
+        export NO_GCE_CHECK=True
+    This script also explicitly passes vertexai=False to the Gemini client
+    below, which avoids the same problem at the code level.
+
 FIRST RUN ONLY:
     A visible browser window will open. Log in to your Windy PREMIUM
     account there, then come back to the terminal and press Enter.
@@ -173,7 +185,12 @@ def capture_all_layers() -> dict:
 
 
 def analyze_with_gemini(image_map: dict):
-    client = genai.Client(api_key=GEMINI_API_KEY)
+    # vertexai=False forces the SDK to use the plain Gemini API-key flow
+    # instead of trying Vertex AI / service-account auth. This avoids the
+    # "401 ACCESS_TOKEN_TYPE_UNSUPPORTED" error that can happen on cloud
+    # VMs (like AWS EC2) where an internal metadata address confuses the
+    # auth library into thinking it's running on Google Cloud.
+    client = genai.Client(api_key=GEMINI_API_KEY, vertexai=False)
 
     print("\nLoading captured images...")
     loaded_images = []
