@@ -1,7 +1,8 @@
 """
 FULL AUTOMATION (PREMIUM): Playwright captures Windy screenshots using your
-logged-in Premium account, then sends them all together to Gemini for
-streaming 15-minute-block solar generation analysis.
+logged-in Premium account, records a short animated video of the cloud
+movement, then sends the screenshots to Gemini for streaming
+15-minute-block solar generation analysis.
 
 Setup:
 1. pip install -r requirements.txt
@@ -59,9 +60,9 @@ if not GEMINI_API_KEY:
         "into it, e.g.:\n  GEMINI_API_KEY=your_real_key_here"
     )
 
-PLANT_NAME = "BHUPALPALLY"
-PLANT_LAT = 18.447931
-PLANT_LON = 79.877263
+PLANT_NAME = "SIRMOUR"
+PLANT_LAT = 24.56253056
+PLANT_LON = 75.09140278
 
 # Calibrated so the screenshot covers ~100km x 100km around the plant
 ZOOM_LEVEL = 11
@@ -76,9 +77,20 @@ LAYERS = {
     "wind": "Wind speed, direction, and gusts",
 }
 
+# ---- Animation video settings ----
+# Records a short video of the animated Clouds layer (cloud movement over
+# time), instead of just a static screenshot -- useful for visually
+# demonstrating which direction weather systems are moving, e.g. in a
+# demo or presentation.
+RECORD_ANIMATION_VIDEO = True
+ANIMATION_LAYER = "satellite"
+ANIMATION_RECORD_SECONDS = 12
+VIDEO_DIR = Path("windy_videos")
+
 STORAGE_STATE_PATH = Path("windy_login.json")
 SCREENSHOT_DIR = Path("windy_screenshots") / f"{PLANT_LAT}_{PLANT_LON}"
 SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+VIDEO_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def ensure_login():
@@ -184,7 +196,263 @@ def capture_all_layers() -> dict:
     return captured
 
 
-def analyze_with_gemini(image_map: dict):
+def dismiss_timeline_overlay(page):
+    """Some layers (e.g. satellite / radar nowcast) show a white info box
+    on top of the timeline -- things like '6:43 PM - 5h ago', '24h ago /
+    6h ago / 1h ago / Next 1h', 'Overlay with radar', 'Blue / Visible /
+    Infra', 'More options...'. This box can sit on top of (or hide) the
+    play button, so it needs to be dismissed first. Since the exact class
+    name can vary by layer, this tries several likely selectors in order
+    and moves on quietly if none match (nothing to close = fine)."""
+    candidates = [
+        "div.closing-x",
+        "[aria-label='Close']",
+        "[title='Close']",
+        "div.timeline-info .close",
+        "div.nowcast-info .close",
+        "svg[class*='close']",
+        "div[class*='closing']",
+    ]
+    for sel in candidates:
+        try:
+            el = page.locator(sel).first
+            if el.is_visible(timeout=1000):
+                el.click(timeout=1000)
+                print(f"  Closed overlay using selector: {sel}")
+                page.wait_for_timeout(500)
+                return True
+        except Exception:
+            continue
+    print("  [INFO] No closable overlay found (may already be closed) -- continuing.")
+    return False
+
+
+def click_play_button(page) -> bool:
+    """Tries several likely selectors for the play (>) button, since
+    different Windy layers (clouds vs satellite/radar nowcast) use
+    different play controls. Confirmed working selector for the Clouds
+    layer is 'div.play-pause' -- the others are fallbacks for layers
+    (like Satellite) that use a different widget."""
+    candidates = [
+        "div.play-pause",
+        "[title='Play']",
+        "[aria-label='Play']",
+        "svg[class*='play']",
+        "div[class*='play']",
+        ".ecmwf-timeline .play",
+        "button[class*='play']",
+    ]
+    for sel in candidates:
+        try:
+            el = page.locator(sel).first
+            if el.is_visible(timeout=1500):
+                el.click(timeout=1500)
+                print(f"  Clicked play using selector: {sel}")
+                return True
+        except Exception:
+            continue
+    print("  [WARN] Could not find any play button automatically -- "
+          "the video will still record, but the map may stay static. "
+          "Inspect the real play button (right-click -> Inspect) and "
+          "add its exact selector to the 'candidates' list above.")
+    return False
+
+
+def click_play_with_forecast(page) -> bool:
+    """
+    Enables the 'Play with forecast' toggle that sits next to the
+    play/pause button on Satellite/Radar nowcast layers (visible in your
+    screenshot, to the right of the timeline). Since the exact class name
+    isn't confirmed via inspect yet, this tries a few reasonable ways to
+    find and click it, in order:
+      1. Click directly on the "Play with forecast" text label -- on most
+         sites clicking a toggle's label also flips the toggle.
+      2. If that doesn't work, look for a toggle/checkbox/switch element
+         that sits immediately next to that text and click it directly.
+    """
+    try:
+        label = page.get_by_text("Play with forecast", exact=False).first
+        if label.is_visible(timeout=3000):
+            label.click(timeout=3000)
+            print("  Clicked 'Play with forecast' label to enable it.")
+            page.wait_for_timeout(500)
+            return True
+    except Exception as e:
+        print(f"  [DEBUG] Clicking 'Play with forecast' label failed: {e}")
+
+    # Fallback: try clicking a toggle/switch/checkbox element sitting right
+    # next to the label (covers the case where the label itself isn't
+    # clickable and the actual switch is a separate sibling element).
+    fallback_selectors = [
+        "xpath=//*[contains(text(),'Play with forecast')]/following-sibling::*[1]",
+        "xpath=//*[contains(text(),'Play with forecast')]/parent::*//*[contains(@class,'checkbox')]",
+        "xpath=//*[contains(text(),'Play with forecast')]/parent::*//*[contains(@class,'switch')]",
+        "xpath=//*[contains(text(),'Play with forecast')]/parent::*//*[contains(@class,'toggle')]",
+    ]
+    for sel in fallback_selectors:
+        try:
+            el = page.locator(sel).first
+            if el.is_visible(timeout=1500):
+                el.click(timeout=1500)
+                print(f"  Clicked 'Play with forecast' toggle using fallback selector: {sel}")
+                page.wait_for_timeout(500)
+                return True
+        except Exception:
+            continue
+
+    print("  [WARN] Could not enable 'Play with forecast' automatically -- "
+          "inspect the actual toggle element (right-click -> Inspect) next "
+          "to that text and add its exact selector to click_play_with_forecast().")
+    return False
+
+
+def click_plant_marker(page):
+
+    """
+    Clicks the center of the map viewport once, so Windy drops a pin/
+    pointer marker exactly on the plant's coordinates. Since the page URL
+    already centers the map on (PLANT_LAT, PLANT_LON), the center of the
+    viewport IS the plant's location -- so a plain center-click places
+    the marker there without needing to search/type coordinates again.
+    """
+    try:
+        center_x = VIEWPORT_WIDTH // 2
+        center_y = VIEWPORT_HEIGHT // 2
+        page.mouse.click(center_x, center_y)
+        print(f"  Clicked map center ({center_x}, {center_y}) to drop a pointer on the plant location.")
+        page.wait_for_timeout(1000)  # let the marker/pin render
+    except Exception as e:
+        print(f"  [WARN] Could not click map to place pointer: {e}")
+
+
+def record_cloud_animation() -> Path | None:
+    """
+    Records a short video of the animated Clouds layer (time-lapse cloud
+    movement) around the plant, using Playwright's built-in video
+    recording. Returns the path to the saved video, or None if recording
+    failed.
+
+    This uses a SEPARATE browser context from capture_all_layers() because
+    Playwright only starts recording once a context is created with
+    record_video_dir set, and only finalizes/saves the file once that
+    context is closed.
+    """
+    if not RECORD_ANIMATION_VIDEO:
+        return None
+
+    print(f"\nRecording {ANIMATION_RECORD_SECONDS}s of the '{ANIMATION_LAYER}' animation...")
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(
+            storage_state=str(STORAGE_STATE_PATH),
+            viewport={"width": VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT},
+            record_video_dir=str(VIDEO_DIR),
+            record_video_size={"width": VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT},
+        )
+        page = context.new_page()
+
+        # IMPORTANT: some layers (e.g. Satellite, Radar) only get a real
+        # animated timeline + play button on Windy's DEDICATED nowcast
+        # page (URL pattern "/-<Layer>-<layer>?..."). The generic
+        # "/{lat}/{lon}?{layer},..." URL used for screenshots instead opens
+        # the normal static forecast page for that layer, which has no
+        # play button at all -- that was why the recording stayed static.
+        DEDICATED_NOWCAST_URLS = {
+            "satellite": "https://www.windy.com/-Satellite-satellite?satellite,{lat},{lon},{zoom},p:cities",
+            "radar": "https://www.windy.com/-Radar-radar?radar,{lat},{lon},{zoom},p:cities",
+        }
+
+        if ANIMATION_LAYER in DEDICATED_NOWCAST_URLS:
+            url = DEDICATED_NOWCAST_URLS[ANIMATION_LAYER].format(
+                lat=PLANT_LAT, lon=PLANT_LON, zoom=ZOOM_LEVEL
+            )
+        else:
+            url = (
+                f"https://www.windy.com/{PLANT_LAT}/{PLANT_LON}"
+                f"?{ANIMATION_LAYER},{PLANT_LAT},{PLANT_LON},{ZOOM_LEVEL},p:cities"
+            )
+        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(5000)  # let the map tiles render first
+        dismiss_popups(page)
+        page.wait_for_timeout(1000)
+
+        # Step 1: close any overlay/info box (e.g. the white timeline info
+        # box that Satellite/Radar layers show) that may be sitting on top
+        # of, or hiding, the play button.
+        dismiss_timeline_overlay(page)
+
+        # Step 2: click the play button to start the time-lapse animation.
+        click_play_button(page)
+
+        # Step 2b: also enable "Play with forecast" so the animation
+        # continues seamlessly from the nowcast into the forecast frames.
+        click_play_with_forecast(page)
+
+        # Step 3: click on the map at the plant's coordinates once, so a
+
+        # pointer/marker is dropped there for the recording.
+        click_plant_marker(page)
+
+        # Record for TWICE the target length. The first pass often shows
+        # brief "loading" spinners as Windy fetches each frame's tile data
+        # for the first time; by the second pass, everything is cached and
+        # plays smoothly. We keep the whole thing recorded (simplest and
+        # most reliable with Playwright) and just use the clean SECOND
+        # half of the saved video -- trim the first ANIMATION_RECORD_SECONDS
+        # off the front with any video trimmer (or ffmpeg, see README).
+        total_record_seconds = ANIMATION_RECORD_SECONDS * 2
+        print(f"  Recording {total_record_seconds}s total -- "
+              f"use the LAST {ANIMATION_RECORD_SECONDS}s as the clean clip "
+              f"(the first pass may show loading spinners while tiles cache).")
+        time.sleep(total_record_seconds)
+
+        video_obj = page.video
+        context.close()  # finalizes and writes the video file
+        browser.close()
+
+        if video_obj is None:
+            return None
+
+        raw_path = Path(video_obj.path())
+
+    # Rename from Playwright's random hash filename to something readable
+    timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    full_path = VIDEO_DIR / f"{PLANT_NAME}_{ANIMATION_LAYER}_{timestamp}_full.webm"
+    try:
+        raw_path.rename(full_path)
+    except Exception:
+        full_path = raw_path  # fall back to the original name if rename fails
+
+    print(f"  [OK] Full video saved: {full_path.resolve()}")
+
+    # Trim off the first ANIMATION_RECORD_SECONDS (the "loading" pass) so
+    # we're left with a clean clip of just the smooth, cached playback.
+    # Requires ffmpeg to be installed and on PATH -- if it isn't, we fall
+    # back to using the full (untrimmed) video instead.
+    clean_path = VIDEO_DIR / f"{PLANT_NAME}_{ANIMATION_LAYER}_{timestamp}_clean.mp4"
+    try:
+        import subprocess
+        subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-i", str(full_path),
+                "-ss", str(ANIMATION_RECORD_SECONDS),
+                "-t", str(ANIMATION_RECORD_SECONDS),
+                str(clean_path),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        print(f"  [OK] Clean trimmed clip saved: {clean_path.resolve()}")
+        return clean_path
+    except Exception as e:
+        print(f"  [WARN] Could not trim video with ffmpeg ({e}). "
+              f"Falling back to the full untrimmed video.")
+        return full_path
+
+
+def analyze_with_gemini(image_map: dict, video_path: Path | None = None):
     # vertexai=False forces the SDK to use the plain Gemini API-key flow
     # instead of trying Vertex AI / service-account auth. This avoids the
     # "401 ACCESS_TOKEN_TYPE_UNSUPPORTED" error that can happen on cloud
@@ -203,6 +471,32 @@ def analyze_with_gemini(image_map: dict):
         f"{i + 1}. {Path(filepath).name} -> shows: {description}"
         for i, (filepath, description) in enumerate(image_map.items())
     )
+
+    # ---- Upload the cloud-movement video, if one was recorded ----
+    video_file = None
+    video_note = ""
+    if video_path is not None and video_path.exists():
+        print(f"\nUploading video for analysis: {video_path}")
+        video_file = client.files.upload(file=str(video_path))
+
+        # Video files need a moment to finish processing on Google's side
+        # before they can be used in a generate_content call.
+        while video_file.state.name == "PROCESSING":
+            print("  Waiting for video to finish processing...")
+            time.sleep(3)
+            video_file = client.files.get(name=video_file.name)
+
+        if video_file.state.name == "FAILED":
+            print("  [WARN] Video processing failed -- continuing with screenshots only.")
+            video_file = None
+        else:
+            print("  [OK] Video ready for analysis.")
+            video_note = (
+                f"\nYou are ALSO given a short ~{ANIMATION_RECORD_SECONDS}-second video "
+                "showing the animated cloud movement over this same location. Use it to "
+                "directly observe the actual direction and approximate speed clouds are "
+                "moving, instead of only inferring this from static images."
+            )
 
     current_datetime = datetime.datetime.now().strftime("%B %d, %Y at %I:%M %p")
 
@@ -224,10 +518,12 @@ Coordinates: {PLANT_LAT}, {PLANT_LON}
 Each screenshot shows a different weather layer, provided in this order:
 
 {image_list_text}
+{video_note}
 
 The satellite and radar images show cloud/precipitation over this ~100km
-region -- use them to judge whether systems are approaching, receding, or
-passing beside the plant, and estimate their direction and rough speed.
+region -- use them (and the video, if provided) to judge whether systems
+are approaching, receding, or passing beside the plant, and estimate
+their direction and rough speed.
 
 The radar layer is a PREMIUM real-time precipitation nowcast (not a model
 estimate) -- treat its rain signal as the most trustworthy for short-term
@@ -261,7 +557,8 @@ After the 8 blocks, give:
 - A one-line overall recommendation for the plant operator for this
   2-hour window
 - A confidence level (High / Medium / Low) based on how clearly cloud
-  and radar movement was visible
+  and radar movement was visible (mention if the video improved this
+  confidence)
 
 Answer in clear, organized bullet points, block by block. Do not extend
 the analysis beyond the next 2 hours.
@@ -272,10 +569,14 @@ the analysis beyond the next 2 hours.
     print(f"GEMINI 15-MIN BLOCK ANALYSIS -- {PLANT_NAME}:")
     print("=" * 60)
 
+    contents = [prompt] + loaded_images
+    if video_file is not None:
+        contents.append(video_file)
+
     full_response_text = ""
     for chunk in client.models.generate_content_stream(
-        model="gemini-2.5-flash",
-        contents=[prompt] + loaded_images,
+        model="gemini-flash-latest",
+        contents=contents,
     ):
         if chunk.text:
             print(chunk.text, end="", flush=True)
@@ -296,12 +597,16 @@ RUN_INTERVAL_SECONDS = 30 * 60
 
 
 def run_once():
-    """Captures screenshots and runs the Gemini analysis a single time."""
+    """Captures screenshots, records a cloud-animation video, and runs
+    the Gemini analysis (using both) a single time."""
     print("Step 1: Capturing screenshots (satellite + premium radar + wind + meteogram)...\n")
     image_map = capture_all_layers()
 
-    print("\nStep 2: Sending screenshots to Gemini for 15-min block analysis...")
-    analyze_with_gemini(image_map)
+    print("\nStep 2: Recording cloud movement animation...")
+    video_path = record_cloud_animation()
+
+    print("\nStep 3: Sending screenshots + video to Gemini for 15-min block analysis...")
+    analyze_with_gemini(image_map, video_path)
 
 
 def main():
